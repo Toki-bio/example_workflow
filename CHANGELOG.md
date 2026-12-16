@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased (phenotype-independent tiers, entry script)
+
+### Added
+- **Tier TDG** (stage 08, `edt.py rank --disease-genes`): rare protein-altering variants in curated disease
+  genes (Gene2Phenotype DD + ClinGen gene validity, moderate or better) that fit the gene's inheritance,
+  found without any phenotype. Added after a blind exome run missed a homozygous novel *ABAT* missense.
+- **Tier TLOF** (`edt.py rank --constraint`): rare LoF in LoF-constrained genes (LOEUF < 0.35). Previously only
+  in the Claude-skill copy of `edt.py`, which had drifted from this repository; the two are one file again.
+- `edt.py genes --agnostic` / `TRIAGE_NO_PHENOTYPE=1`: an explicit no-phenotype run (gene set = attention
+  genes only). Without phenotype and without the flag, stage 08 refuses to start.
+- `TRIAGE_REFS`: reference bundle switches on TLOF and TDG and supplies the local ClinVar VCF.
+- `pipeline/run_case.sh`: entry script; refuses a checkout that is not current `origin/main`, requires
+  `COHORT` (uzbek = lysosomal attention genes) and the phenotype or the no-phenotype flag.
+- Every stage-08 `manifest.json` records the repository commit and the number of uncommitted files.
+- `scan` writes `allcalls.tsv` (genotype/depth of every call genome-wide); with Nirvana, every call is annotated.
+
 ## Unreleased (cohort attention genes)
 
 ### Added

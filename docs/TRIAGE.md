@@ -9,6 +9,21 @@ age (for example 11 of 12 submissions P/LP plus one old VUS). Such variants neve
 
 ## Run
 
+Use the entry script. It refuses to run from a checkout that is not the current `origin/main`, demands
+the cohort (`COHORT=uzbek` applies the lysosomal attention genes of `docs/COHORT_NOTES.md`; `COHORT=none`
+says no cohort rule applies), demands the phenotype or the explicit no-phenotype flag, and writes the
+commit hash into `manifest.json`:
+
+```bash
+export TRIAGE_REFS=/staging/refs/exome_triage/current     # reference bundle: TLOF + TDG tiers, local ClinVar
+export TRIAGE_NIRVANA=sample.norm.json.gz                 # Nirvana JSON of the same normalised VCF
+COHORT=uzbek TRIAGE_HPO="HP:0001250" TRIAGE_KEYWORDS="epilep seizure"   bash pipeline/run_case.sh SAMPLE sample.norm.vcf.gz results/SAMPLE_triage
+# no referral phenotype (blind screen) -- must be said explicitly:
+COHORT=uzbek TRIAGE_NO_PHENOTYPE=1 bash pipeline/run_case.sh SAMPLE sample.norm.vcf.gz results/SAMPLE_blind
+```
+
+Stage 08 directly (the entry script calls it):
+
 ```bash
 export TRIAGE_HPO="HP:0001250 HP:0007359"        # HPO terms translated from the referral
 export TRIAGE_KEYWORDS="epilep seizure"          # PanelApp panel-name keywords
@@ -29,6 +44,17 @@ omitted a gene that PanelApp's epilepsy panels contain).
 | T1b | ClinVar aggregate Conflicting, but at least one submission is P/LP (`CLNSIGCONF`) |
 | T2 | gnomAD frequency < 0.1 %, protein-altering or splice, in a phenotype gene, **ClinVar ignored** |
 | T2r | the same at 0.1-1 % (recessive range) |
+| TLOF | loss-of-function (stop, frameshift, canonical splice, start lost) with gnomAD AF < 0.01 % in a LoF-constrained gene (gnomAD v4.1 LOEUF < 0.35); **phenotype-independent**, genome-wide (needs `TRIAGE_REFS`) |
+| TDG | protein-altering variant in a curated disease gene (Gene2Phenotype DD panel definitive/strong/moderate, ClinGen gene validity Definitive/Strong/Moderate) that fits the gene's inheritance: recessive genes, AF < 1 % and homozygous/hemizygous or two such hits in the gene (phase unknown); dominant genes, AF < 0.01 % and LoF or REVEL >= 0.5 or AlphaMissense >= 0.564. **Phenotype-independent**, genome-wide (needs `TRIAGE_REFS`) |
+
+TLOF and TDG see every call only when the annotation is Nirvana (`TRIAGE_NIRVANA`): with the Ensembl VEP
+REST fallback only the phenotype-gene calls and ClinVar hits are annotated. Their hits outside the
+phenotype genes go to `outside_phenotype.tsv` with the ClinVar-tier hits; read that file in every run.
+
+Why TDG exists: a homozygous, never-reported missense variant in a known recessive disease gene (no
+ClinVar record, gnomAD 1 in 1.6 million alleles; *ABAT* c.404C>T in a 2026-12 exome) is invisible to the
+ClinVar tiers and to the constrained-LoF tier, and a blind run (no phenotype) has no T2 gene set. TDG
+catches it without any phenotype.
 
 A ClinVar label may add a variant to the list; it never removes one. Variants that could not be
 annotated stay in T2, flagged. Scores only reorder: single heterozygotes in recessive-only genes, low allele

@@ -11,6 +11,10 @@ Commands (run in this order; every step writes into --out DIR and appends to DIR
                           green (+amber with --amber), plus HPO-annotated genes of each HPO term,
                           plus --require genes: symbols or gene-list files that a cohort rule says
                           must be reviewed whatever the phenotype sources return)
+  genes    --agnostic [--require ...]
+           -> no referral phenotype: no PanelApp/HPO genes, only --require genes (cohort rule); the
+              phenotype-independent tiers (ClinVar, TLOF, TDG) carry the search, their hits outside the
+              gene set go to outside_phenotype.tsv
   regions  -> regions.tsv  (gene spans from Ensembl REST; pad 5 kb)
   scan     --vcf FILE.vcf[.gz] [--sample NAME] [--min-qual 20]
            -> calls.tsv   (every non-ref genotype inside phenotype-gene spans; nothing else dropped)
@@ -23,7 +27,8 @@ Commands (run in this order; every step writes into --out DIR and appends to DIR
                              with a P/LP submission (--all-clinvar: every hit). Parallel, cached in
                              annotate_cache.jsonl (re-running resumes), failed chunks are split and
                              retried; unannotatable variants are listed in annotate_failed.tsv)
-  rank     [--af-dominant 0.001] [--af-recessive 0.01] [--top 30]
+  rank     [--constraint gnomad_v4.1_constraint.tsv] [--disease-genes G2P_DD_panel.csv clingen_gene_validity.csv]
+           [--af-dominant 0.001] [--af-recessive 0.01] [--top 30]
            -> tiers.tsv (union of independent tiers, phenotype genes), candidates.tsv (top N),
               outside_phenotype.tsv (ClinVar-tier variants in genes outside the phenotype set; reported
               separately, never dropped)
@@ -177,9 +182,11 @@ def add_required_genes(genes, required, label="required"):
 def cmd_genes(a):
     os.makedirs(a.out, exist_ok=True)
     genes, panels_used = {}, []
+    if not a.agnostic and not (a.keywords or a.hpo):
+        sys.exit("genes: give --hpo/--keywords from the referral, or --agnostic when there is no phenotype")
     kws = [k.lower() for k in (a.keywords or [])]
     levels = {"3"} | ({"2"} if a.amber else set())
-    for site in PANELAPP:
+    for site in ([] if a.agnostic else PANELAPP):
         try:
             panels = panelapp_panels(site)
         except Exception as e:
@@ -203,7 +210,7 @@ def cmd_genes(a):
                 e["sources"].add(f"PanelApp{site}:{p['id']}:{'green' if str(g['confidence_level'])=='3' else 'amber'}")
                 if g.get("mode_of_inheritance"):
                     e["moi"].add(g["mode_of_inheritance"].split(",")[0][:60])
-    for hpo in a.hpo or []:
+    for hpo in ([] if a.agnostic else (a.hpo or [])):
         d = http(f"https://ontology.jax.org/api/network/annotation/{hpo}")
         for g in d.get("genes", []):
             e = genes.setdefault(g["name"], {"gene": g["name"], "sources": set(), "moi": set()})
@@ -216,7 +223,7 @@ def cmd_genes(a):
              "moi": ";".join(sorted(v["moi"]))} for k, v in sorted(genes.items())]
     write_tsv(os.path.join(a.out, "genes.tsv"), rows, ["gene", "n_sources", "sources", "moi"])
     manifest(a.out, "genes", {"date": str(date.today()), "keywords": a.keywords, "hpo": a.hpo,
-                              "amber": a.amber, "required": required, "sources": panels_used,
+                              "amber": a.amber, "agnostic": bool(a.agnostic), "required": required, "sources": panels_used,
                               "n_genes": len(rows)})
     print(f"{len(rows)} genes from {len(panels_used)} panels/terms -> genes.tsv")
     for s in panels_used:
@@ -283,7 +290,7 @@ def cmd_scan(a):
     regs = {}
     for r in read_tsv(os.path.join(a.out, "regions.tsv")):
         regs.setdefault(r["chrom"], []).append((int(r["start"]), int(r["end"]), r["gene"]))
-    calls, allkeys, header_sample, si = [], [], None, None
+    calls, allkeys, all_rows, header_sample, si = [], [], [], None, None
     n_total = 0
     with open_text(a.vcf) as f:
         for line in f:
@@ -319,6 +326,8 @@ def cmd_scan(a):
                     flag = "LOWQUAL"
                 else:
                     flag = t[6] if t[6] not in (".", "PASS") else ""
+                all_rows.append({"key": k, "gene_span": "", "gt": gt, "qual": qual, "filter": t[6],
+                                 "flag": flag, "ad": ad, "dp": fv.get("DP", ""), "gq": fv.get("GQ", "")})
                 for s, e, g in regs.get(chrom, []):
                     if s <= pos <= e:
                         calls.append({"key": k, "gene_span": g, "gt": gt, "qual": qual,
@@ -326,6 +335,8 @@ def cmd_scan(a):
                                       "dp": fv.get("DP", ""), "gq": fv.get("GQ", "")})
                         break
     write_tsv(os.path.join(a.out, "calls.tsv"), calls,
+              ["key", "gene_span", "gt", "qual", "filter", "flag", "ad", "dp", "gq"])
+    write_tsv(os.path.join(a.out, "allcalls.tsv"), all_rows,
               ["key", "gene_span", "gt", "qual", "filter", "flag", "ad", "dp", "gq"])
     with open(os.path.join(a.out, "allcalls.keys"), "w", encoding="utf-8") as f:
         f.write("\n".join(allkeys) + "\n")
@@ -561,6 +572,8 @@ def cmd_annotate(a):
                 pass
     if a.nirvana:
         nv = load_nirvana(a.nirvana)
+        # Nirvana annotated every call already: keep them all, so the genome-wide tiers (TLOF, TDG) see them
+        keys = sorted(set(keys) | set(nv))
         for k in keys:
             if k in nv:
                 ann[k] = nv[k]
@@ -623,7 +636,90 @@ def fnum(x, d=None):
         return d
 
 
-def tiers_for(call, ann, cv, genes, af_dom, af_rec):
+LOF_TERMS = {"transcript_ablation", "splice_acceptor_variant", "splice_donor_variant", "stop_gained",
+             "frameshift_variant", "start_lost"}
+LOEUF_MAX = 0.35        # gnomAD v4 suggested cut-off for strongly LoF-constrained genes
+LOF_AF_MAX = 1e-4       # TLOF and the dominant arm of TDG
+TDG_REVEL, TDG_AM = 0.5, 0.564   # missense support for the dominant arm of TDG (AlphaMissense: likely pathogenic)
+TDG_LEVELS_G2P = {"definitive", "strong", "moderate"}
+TDG_LEVELS_CLINGEN = {"Definitive", "Strong", "Moderate"}
+
+
+def load_constraint(path):
+    """gene -> LOEUF (lof.oe_ci.upper) from the gnomAD constraint table, canonical transcript rows."""
+    out = {}
+    for r in read_tsv(path):
+        if str(r.get("canonical", "")).lower() not in ("true", "1"):
+            continue
+        v = fnum(r.get("lof.oe_ci.upper"))
+        if v is not None and r.get("gene"):
+            out[r["gene"]] = v
+    return out
+
+
+def load_disease_genes(paths):
+    """Curated gene-disease sets with inheritance, phenotype-independent: gene -> {"rec", "dom", "src"}.
+    Accepts the Gene2Phenotype panel CSV (confidence definitive/strong/moderate; allelic requirement
+    biallelic -> rec, monoallelic -> dom) and the ClinGen gene-validity CSV (Definitive/Strong/Moderate;
+    AR/XL/SD -> rec, AD/XL/SD -> dom). File type is recognised from the header."""
+    out = {}
+
+    def put(g, rec, dom, src):
+        e = out.setdefault(g, {"rec": False, "dom": False, "src": set()})
+        e["rec"] |= rec
+        e["dom"] |= dom
+        e["src"].add(src)
+
+    for p in paths or []:
+        with open(p, encoding="utf-8", newline="") as f:
+            rows = list(csv.reader(f))
+        hdr = next((i for i, r in enumerate(rows) if r and r[0] in ("g2p id", "GENE SYMBOL")), None)
+        if hdr is None:
+            sys.exit(f"--disease-genes: {p} is neither a G2P panel CSV nor a ClinGen gene-validity CSV")
+        h = rows[hdr]
+        if h[0] == "g2p id":
+            ig, ia, ic = h.index("gene symbol"), h.index("allelic requirement"), h.index("confidence")
+            for r in rows[hdr + 1:]:
+                if len(r) > max(ig, ia, ic) and r[ic].lower() in TDG_LEVELS_G2P:
+                    put(r[ig], "biallelic" in r[ia], "monoallelic" in r[ia], "G2P")
+        else:
+            for r in rows[hdr + 1:]:
+                if len(r) >= 7 and r[6] in TDG_LEVELS_CLINGEN:
+                    put(r[0], r[4] in ("AR", "XL", "SD"), r[4] in ("AD", "XL", "SD"), "ClinGen")
+    return out
+
+
+def tdg_assign(hits, dg, af_rec):
+    """Tier TDG (disease gene, phenotype-independent). hits: key -> dict(gene, gt, af, lof, revel, am)
+    for protein-altering calls. Recessive genes: AF < af_rec and homozygous/hemizygous, or >= 2 such
+    hits in the gene (phase unknown). Dominant genes: AF < LOF_AF_MAX and (LoF or REVEL >= 0.5 or
+    AlphaMissense >= 0.564). Returns key -> note."""
+    from collections import defaultdict
+    per_gene = defaultdict(list)
+    for k, h in hits.items():
+        if h["gene"] in dg and h["af"] < af_rec:
+            per_gene[h["gene"]].append(k)
+    out = {}
+    for g, ks in per_gene.items():
+        e = dg[g]
+        src = "+".join(sorted(e["src"]))
+        if e["rec"]:
+            for k in ks:
+                gt = hits[k]["gt"]
+                if gt in ("1/1", "1"):
+                    out[k] = f"TDG recessive ({src}): homozygous/hemizygous rare protein-altering"
+                elif len(ks) >= 2:
+                    out[k] = f"TDG recessive ({src}): {len(ks)} rare protein-altering hits in gene, phase unknown"
+        if e["dom"]:
+            for k in ks:
+                h = hits[k]
+                if k not in out and h["af"] < LOF_AF_MAX and (
+                        h["lof"] or (h["revel"] or 0) >= TDG_REVEL or (h["am"] or 0) >= TDG_AM):
+                    out[k] = f"TDG dominant ({src}): very rare, LoF or damaging-missense prediction"
+    return out
+
+
+def tiers_for(call, ann, cv, genes, af_dom, af_rec, loeuf=None):
     t, notes = clinvar_tiers(cv)
     ae, ag = fnum(ann.get("gnomade_af")), fnum(ann.get("gnomadg_af"))
     vals = [v for v in (ae, ag) if v is not None]
@@ -646,6 +742,12 @@ def tiers_for(call, ann, cv, genes, af_dom, af_rec):
             notes.append(f"AF {af:g} only plausible for recessive")
         if ann.get("vep_status") != "ok":
             notes.append("VEP failed - review manually")
+    if loeuf:
+        g_ = ann.get("vep_gene", "")
+        lof = set((ann.get("any_protein_altering") or "").split(",")) & LOF_TERMS
+        if lof and g_ in loeuf and loeuf[g_] < LOEUF_MAX and af < LOF_AF_MAX:
+            t.append("TLOF")
+            notes.append(f"loss-of-function in constrained gene (LOEUF {loeuf[g_]:.2f}), phenotype-independent")
     return t, af, in_pheno, notes, af_max
 
 
@@ -705,6 +807,8 @@ def score(tiers, ann, af, genes_row, adj=0.0):
     s += 4 if "T1a" in tiers else 0
     s += 3 if "T1b" in tiers else 0
     s += 3 if "T2" in tiers else (1 if "T2r" in tiers else 0)
+    s += 2.5 if "TLOF" in tiers else 0
+    s += 2.5 if "TDG" in tiers else 0
     imp = ann.get("impact", "")
     s += {"HIGH": 3, "MODERATE": 1.5, "LOW": 0.3}.get(imp, 0)
     s += 1.5 if af == 0 else (1 if af < 1e-5 else 0)
@@ -733,13 +837,38 @@ def cmd_rank(a):
         calls.setdefault(c["key"], c)
     cv = {h["key"]: h for h in read_tsv(os.path.join(a.out, "clinvar_hits.tsv"))}
     ann = {r["key"]: r for r in read_tsv(os.path.join(a.out, "annotated.tsv"))}
+    loeuf = load_constraint(a.constraint) if getattr(a, "constraint", None) else None
+    dg = load_disease_genes(a.disease_genes) if getattr(a, "disease_genes", None) else None
+    allc = {}
+    allc_p = os.path.join(a.out, "allcalls.tsv")
+    if (loeuf or dg) and os.path.exists(allc_p):
+        for c in read_tsv(allc_p):
+            if c["key"] in ann:
+                allc.setdefault(c["key"], c)
+    universe = sorted(set(calls) | set(cv) | (set(ann) if (loeuf or dg) else set()))
+    tdg = {}
+    if dg:
+        hits = {}
+        for k in universe:
+            an = ann.get(k, {})
+            if not an.get("any_protein_altering"):
+                continue
+            vals = [v for v in (fnum(an.get("gnomade_af")), fnum(an.get("gnomadg_af"))) if v is not None]
+            hits[k] = {"gene": an.get("vep_gene", ""), "gt": (calls.get(k) or allc.get(k) or {}).get("gt", ""),
+                       "af": max(vals) if vals else 0.0,
+                       "lof": bool(set(an["any_protein_altering"].split(",")) & LOF_TERMS),
+                       "revel": fnum(an.get("revel")), "am": fnum(an.get("alphamissense"))}
+        tdg = tdg_assign(hits, dg, a.af_recessive)
     rows, outside = [], []
-    for k in sorted(set(calls) | set(cv)):
+    for k in universe:
         an = ann.get(k, {"vep_status": "NOT_ANNOTATED_KEEP"})
-        tiers, af, in_pheno, notes, af_max = tiers_for(calls.get(k), an, cv.get(k), genes, a.af_dominant, a.af_recessive)
+        tiers, af, in_pheno, notes, af_max = tiers_for(calls.get(k), an, cv.get(k), genes, a.af_dominant, a.af_recessive, loeuf)
+        if k in tdg:
+            tiers.append("TDG")
+            notes.append(tdg[k])
         if not tiers:
             continue
-        c = calls.get(k, {})
+        c = calls.get(k) or allc.get(k, {})
         g = an.get("vep_gene") or c.get("gene_span") or (cv.get(k) or {}).get("gene", "")
         if c.get("flag"):
             notes.append(f"call flag: {c['flag']}")
@@ -775,10 +904,13 @@ def cmd_rank(a):
     tc = Counter(t for r in rows for t in r["tiers"].split(","))
     n_unann = sum(1 for r in rows if "VEP failed" in r["notes"])
     manifest(a.out, "rank", {"af_dominant": a.af_dominant, "af_recessive": a.af_recessive,
+                             "constraint": os.path.abspath(a.constraint) if loeuf else None,
+                             "disease_genes": [os.path.abspath(x) for x in a.disease_genes] if dg else None,
+                             "n_disease_genes": len(dg) if dg else 0,
                              "tier_counts": dict(tc), "n_union": len(rows), "n_outside_phenotype": len(outside),
                              "n_unannotated_in_union": n_unann, "top": a.top})
     print(f"union of tiers (phenotype genes): {len(rows)} variants; tier counts {dict(tc)}; "
-          f"{len(outside)} ClinVar-tier variants outside the phenotype genes -> outside_phenotype.tsv")
+          f"{len(outside)} ClinVar/TLOF/TDG-tier variants outside the phenotype genes -> outside_phenotype.tsv")
     if n_unann:
         print(f"WARNING: {n_unann} variants in the union were never annotated (see annotate_failed.tsv)", file=sys.stderr)
     for r in rows[:a.top]:
@@ -1029,12 +1161,12 @@ def main():
         p.add_argument("--out", required=(name != "control"), default=".")
         p.set_defaults(func=f)
         return p
-    p = add("genes", cmd_genes); p.add_argument("--hpo", nargs="*"); p.add_argument("--keywords", nargs="*"); p.add_argument("--amber", action="store_true"); p.add_argument("--exclude", nargs="*", help="drop matched PanelApp panels whose name contains any of these substrings"); p.add_argument("--require", nargs="*", help="gene symbols and/or gene-list files always added to the gene set (cohort rule, see docs/COHORT_NOTES.md)")
+    p = add("genes", cmd_genes); p.add_argument("--hpo", nargs="*"); p.add_argument("--keywords", nargs="*"); p.add_argument("--amber", action="store_true"); p.add_argument("--agnostic", action="store_true", help="no referral phenotype: gene set = --require genes only"); p.add_argument("--exclude", nargs="*", help="drop matched PanelApp panels whose name contains any of these substrings"); p.add_argument("--require", nargs="*", help="gene symbols and/or gene-list files always added to the gene set (cohort rule, see docs/COHORT_NOTES.md)")
     add("regions", cmd_regions)
     p = add("scan", cmd_scan); p.add_argument("--vcf", required=True); p.add_argument("--sample"); p.add_argument("--min-qual", type=float, default=20)
     p = add("clinvar", cmd_clinvar); p.add_argument("--clinvar-vcf")
     p = add("annotate", cmd_annotate); p.add_argument("--workers", type=int, default=4); p.add_argument("--all-clinvar", action="store_true"); p.add_argument("--force", action="store_true"); p.add_argument("--nirvana", help="annotate from a Nirvana .json.gz (run on the whole VCF) instead of Ensembl VEP REST")
-    p = add("rank", cmd_rank); p.add_argument("--af-dominant", type=float, default=0.001); p.add_argument("--af-recessive", type=float, default=0.01); p.add_argument("--top", type=int, default=30)
+    p = add("rank", cmd_rank); p.add_argument("--af-dominant", type=float, default=0.001); p.add_argument("--af-recessive", type=float, default=0.01); p.add_argument("--top", type=int, default=30); p.add_argument("--constraint", help="gnomAD constraint table (adds tier TLOF: LoF in LOEUF<0.35 genes)"); p.add_argument("--disease-genes", nargs="*", help="G2P panel CSV and/or ClinGen gene-validity CSV (adds tier TDG, phenotype-independent)")
     p = add("dossier", cmd_dossier); p.add_argument("--top", type=int, default=15); p.add_argument("--variants", nargs="*")
     add("control", cmd_control)
     a = ap.parse_args()

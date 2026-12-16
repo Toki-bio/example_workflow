@@ -158,3 +158,93 @@ class TestMoi(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDiseaseGeneTier(unittest.TestCase):
+    """Tier TDG: phenotype-independent, curated disease genes (G2P / ClinGen) with inheritance."""
+    def files(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        g2p = os.path.join(d, "g2p.csv")
+        with open(g2p, "w", encoding="utf-8", newline="") as f:
+            f.write("g2p id,gene symbol,allelic requirement,confidence\n"
+                    "G1,RECG,biallelic_autosomal,definitive\n"
+                    "G2,DOMG,monoallelic_autosomal,strong\n"
+                    "G3,WEAKG,biallelic_autosomal,limited\n")
+        cg = os.path.join(d, "clingen.csv")
+        with open(cg, "w", encoding="utf-8", newline="") as f:
+            f.write('"CLINGEN GENE DISEASE VALIDITY CURATIONS"\n"+++"\n'
+                    '"GENE SYMBOL","GENE ID (HGNC)","DISEASE LABEL","DISEASE ID (MONDO)","MOI","SOP","CLASSIFICATION"\n'
+                    '"+++"\n"XG","HGNC:1","x","MONDO:1","XL","SOP10","Moderate"\n'
+                    '"DISPUTEDG","HGNC:2","x","MONDO:2","AR","SOP10","Disputed"\n')
+        return [g2p, cg]
+
+    def test_loader_levels_and_inheritance(self):
+        dg = edt.load_disease_genes(self.files())
+        self.assertTrue(dg["RECG"]["rec"] and not dg["RECG"]["dom"])
+        self.assertTrue(dg["DOMG"]["dom"] and not dg["DOMG"]["rec"])
+        self.assertTrue(dg["XG"]["rec"] and dg["XG"]["dom"])
+        self.assertNotIn("WEAKG", dg)
+        self.assertNotIn("DISPUTEDG", dg)
+
+    def hit(self, gene, gt, af=0.0, lof=False, revel=None, am=None):
+        return {"gene": gene, "gt": gt, "af": af, "lof": lof, "revel": revel, "am": am}
+
+    def test_homozygous_rare_missense_in_recessive_gene(self):
+        # the ABAT c.404C>T case: homozygous, gnomAD 1e-6, no ClinVar record, no phenotype given
+        dg = edt.load_disease_genes(self.files())
+        out = edt.tdg_assign({"k1": self.hit("RECG", "1/1", af=1e-6)}, dg, 0.01)
+        self.assertIn("k1", out)
+
+    def test_single_het_in_recessive_gene_is_not_tdg(self):
+        dg = edt.load_disease_genes(self.files())
+        self.assertEqual(edt.tdg_assign({"k1": self.hit("RECG", "0/1")}, dg, 0.01), {})
+
+    def test_two_hets_in_recessive_gene(self):
+        dg = edt.load_disease_genes(self.files())
+        out = edt.tdg_assign({"k1": self.hit("RECG", "0/1"), "k2": self.hit("RECG", "0/1", af=0.002)}, dg, 0.01)
+        self.assertEqual(set(out), {"k1", "k2"})
+
+    def test_common_variant_never_tdg(self):
+        dg = edt.load_disease_genes(self.files())
+        self.assertEqual(edt.tdg_assign({"k1": self.hit("RECG", "1/1", af=0.05)}, dg, 0.01), {})
+
+    def test_dominant_needs_very_rare_and_damaging(self):
+        dg = edt.load_disease_genes(self.files())
+        hits = {"lof": self.hit("DOMG", "0/1", lof=True),
+                "am": self.hit("DOMG", "0/1", am=0.9),
+                "benign_pred": self.hit("DOMG", "0/1", revel=0.1, am=0.1),
+                "too_common": self.hit("DOMG", "0/1", af=5e-4, lof=True)}
+        self.assertEqual(set(edt.tdg_assign(hits, dg, 0.01)), {"lof", "am"})
+
+    def test_gene_outside_curated_sets_is_not_tdg(self):
+        dg = edt.load_disease_genes(self.files())
+        self.assertEqual(edt.tdg_assign({"k1": self.hit("OTHER", "1/1", lof=True)}, dg, 0.01), {})
+
+
+class TestConstrainedLof(unittest.TestCase):
+    def test_tlof_needs_constrained_gene_and_rare(self):
+        ann = {"vep_status": "ok", "vep_gene": "C1", "all_genes": "C1",
+               "any_protein_altering": "stop_gained", "gnomade_af": "", "gnomadg_af": ""}
+        t = edt.tiers_for(None, ann, None, {}, 0.001, 0.01, {"C1": 0.2})[0]
+        self.assertIn("TLOF", t)
+        t = edt.tiers_for(None, ann, None, {}, 0.001, 0.01, {"C1": 0.9})[0]
+        self.assertNotIn("TLOF", t)
+
+
+class TestAgnosticGenes(unittest.TestCase):
+    def test_agnostic_keeps_required_genes_without_network(self):
+        import argparse, tempfile
+        d = tempfile.mkdtemp()
+        a = argparse.Namespace(out=d, keywords=None, hpo=None, amber=False, exclude=None,
+                               agnostic=True, require=["GBA1", "GAA"])
+        edt.cmd_genes(a)
+        rows = edt.read_tsv(os.path.join(d, "genes.tsv"))
+        self.assertEqual({r["gene"] for r in rows}, {"GBA1", "GAA"})
+
+    def test_no_phenotype_and_no_flag_refuses(self):
+        import argparse, tempfile
+        a = argparse.Namespace(out=tempfile.mkdtemp(), keywords=None, hpo=None, amber=False, exclude=None,
+                               agnostic=False, require=None)
+        with self.assertRaises(SystemExit):
+            edt.cmd_genes(a)
