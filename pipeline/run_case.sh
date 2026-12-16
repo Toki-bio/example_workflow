@@ -22,6 +22,10 @@ if [[ $# -ne 3 ]]; then
   exit 1
 fi
 repo="$(cd "$(dirname "$0")/.." && pwd)"
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))' || {
+  echo "python3 >= 3.7 needed ($(command -v python3) is $(python3 -V 2>&1)); put a newer python3 first in PATH" >&2
+  exit 1
+}
 
 # 1. current code
 stale=""
